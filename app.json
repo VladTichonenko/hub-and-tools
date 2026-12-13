@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Hub & Tools",
+    "slug": "hub-and-tools",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0b0b25",
+    "plugins": [
+      "./plugins/withAndroidCameraIntent.cjs",
+      "expo-notifications"
+    ],
+    "android": {
+      "package": "com.hubandtools.portal",
+      "permissions": ["android.permission.VIBRATE"]
+    },
+    "ios": {
+      "bundleIdentifier": "com.hubandtools.portal",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Use the camera to attach a verification photo when requested by a partner.",
+        "NSPhotoLibraryUsageDescription": "Choose a verification photo to attach when requested by a partner."
+      }
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "ec782195-425b-44de-8b7b-790cdbf8a03a"
+      }
+    },
+    "owner": "vlad6867911"
+  }
+}

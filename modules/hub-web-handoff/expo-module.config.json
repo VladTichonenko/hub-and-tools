@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["HubWebHandoffModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.hubwebhandoff.HubWebHandoffModule"]
+  }
+}

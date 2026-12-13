@@ -1,0 +1,407 @@
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
+index 1b5c4c9..7aab026 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebChromeClient.java
+@@ -84,6 +84,14 @@ public class RNCWebChromeClient extends WebChromeClient implements LifecycleEven
+ 
+     @Override
+     public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
++        RNCWebView opener = (RNCWebView) view;
++        if (opener.preservePopupContext) {
++            return isUserGesture && RNCWebViewPopup.open(opener, resultMsg);
++        }
++        // The payment screen supports one popup at a time.
++        if (opener.attachedPopupId != null) {
++            return false;
++        }
+ 
+         final WebView newWebView = new WebView(view.getContext());
+ 
+@@ -111,6 +119,13 @@ public class RNCWebChromeClient extends WebChromeClient implements LifecycleEven
+         return true;
+     }
+ 
++    @Override
++    public void onCloseWindow(WebView window) {
++        if (window instanceof RNCWebView) {
++            RNCWebViewPopup.close((RNCWebView) window);
++        }
++    }
++
+     @Override
+     public boolean onConsoleMessage(ConsoleMessage message) {
+         if (ReactBuildConfig.DEBUG) {
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
+index 80c6803..593c013 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebView.java
+@@ -44,6 +44,7 @@ import com.reactnativecommunity.webview.events.TopMessageEvent;
+ import org.json.JSONException;
+ import org.json.JSONObject;
+ 
++import java.lang.ref.WeakReference;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -79,6 +80,16 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+     protected boolean nestedScrollEnabled = false;
+     protected ProgressChangedFilter progressChangedFilter;
+ 
++    boolean preservePopupContext;
++    String pendingPopupId;
++    String openedPopupId;
++    String attachedPopupId;
++    WeakReference<RNCWebView> popupOpener;
++
++    // Request interception runs on a worker thread.
++    volatile Set<String> allowedNavigationOrigins;
++    volatile String allowedNavigationPathPrefix;
++
+     /**
+      * WebView must be created with an context of the current activity
+      * <p>
+@@ -416,6 +427,7 @@ public class RNCWebView extends WebView implements LifecycleEventListener {
+ 
+     @Override
+     public void destroy() {
++        RNCWebViewPopup.detach(this);
+         if (mWebChromeClient != null) {
+             mWebChromeClient.onHideCustomView();
+         }
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+index 209b855..cda065f 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewClient.java
+@@ -1,6 +1,7 @@
+ package com.reactnativecommunity.webview;
+ 
+ import android.graphics.Bitmap;
++import android.net.Uri;
+ import android.net.http.SslError;
+ import android.os.Build;
+ import android.os.SystemClock;
+@@ -32,6 +33,10 @@ import com.reactnativecommunity.webview.events.TopRenderProcessGoneEvent;
+ import com.reactnativecommunity.webview.events.TopShouldStartLoadWithRequestEvent;
+ import android.webkit.CookieManager;
+ 
++import java.io.ByteArrayInputStream;
++import java.util.Collections;
++import java.util.Locale;
++import java.util.Set;
+ import java.util.concurrent.atomic.AtomicReference;
+ 
+ public class RNCWebViewClient extends WebViewClient {
+@@ -134,8 +139,45 @@ public class RNCWebViewClient extends WebViewClient {
+ 
+     @Override
+     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+-        final String url = request.getUrl().toString();
+-        return this.shouldOverrideUrlLoading(view, url);
++        // Only the main frame can request an external app handoff.
++        Uri uri = request.getUrl();
++        if (!request.isForMainFrame()) {
++            String scheme = uri.getScheme();
++            return !"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)
++                    && !"about:blank".equals(uri.toString());
++        }
++        return this.shouldOverrideUrlLoading(view, uri.toString());
++    }
++
++    @Override
++    public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
++        RNCWebView webView = (RNCWebView) view;
++        Set<String> origins = webView.allowedNavigationOrigins;
++        Uri uri = request.getUrl();
++        String scheme = uri.getScheme();
++        if (origins != null && request.isForMainFrame()
++                && ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
++                && !isAllowedNavigation(uri, origins, webView.allowedNavigationPathPrefix)) {
++            // Chromium skips shouldOverrideUrlLoading for POST. Refuse an unlisted top-level
++            // network request rather than trying to reissue it via loadUrl.
++            webView.post(() -> RNCWebViewPopup.notifyBlockedNavigation(webView));
++            return new WebResourceResponse("text/plain", "UTF-8", 403, "Navigation blocked",
++                    Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
++        }
++        return super.shouldInterceptRequest(view, request);
++    }
++
++    private static boolean isAllowedNavigation(Uri uri, Set<String> origins, String pathPrefix) {
++        String host = uri.getHost();
++        if (host == null || uri.getUserInfo() != null) {
++            return false;
++        }
++        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
++        int port = uri.getPort();
++        boolean defaultPort = port == -1 || port == ("https".equals(scheme) ? 443 : 80);
++        String origin = scheme + "://" + host.toLowerCase(Locale.ROOT) + (defaultPort ? "" : ":" + port);
++        String path = uri.getEncodedPath();
++        return origins.contains(origin) && (pathPrefix == null || (path != null && path.startsWith(pathPrefix)));
+     }
+ 
+     @Override
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
+index f83033b..5cd0b7f 100644
+--- a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewManagerImpl.kt
+@@ -268,7 +268,34 @@ class RNCWebViewManagerImpl(private val newArch: Boolean = false) {
+         viewWrapper.webView.setBasicAuthCredential(basicAuthCredential)
+     }
+ 
++    fun setPreservePopupContext(viewWrapper: RNCWebViewWrapper, preserve: Boolean) {
++        viewWrapper.webView.preservePopupContext = preserve
++    }
++
++    fun setNativePopupId(viewWrapper: RNCWebViewWrapper, popupId: String?) {
++        viewWrapper.webView.pendingPopupId = popupId
++    }
++
++    fun setAllowedNavigationOrigins(viewWrapper: RNCWebViewWrapper, origins: ReadableArray?) {
++        viewWrapper.webView.allowedNavigationOrigins = origins?.let {
++            (0 until it.size()).mapNotNull { index -> it.getString(index) }.toSet()
++        }
++    }
++
++    fun setAllowedNavigationPathPrefix(viewWrapper: RNCWebViewWrapper, pathPrefix: String?) {
++        viewWrapper.webView.allowedNavigationPathPrefix = pathPrefix
++    }
++
+     fun onAfterUpdateTransaction(viewWrapper: RNCWebViewWrapper) {
++        val webView = viewWrapper.webView
++        webView.pendingPopupId?.let { popupId ->
++            webView.pendingPopupId = null
++            // Wait for the child to mount with its own clients and settings, then hand over the
++            // Chromium context before loading a source (the original request belongs to it).
++            webView.post { RNCWebViewPopup.attach(popupId, webView) }
++            mPendingSource = null
++            return
++        }
+         mPendingSource?.let { source ->
+             loadSource(viewWrapper, source)
+         }
+diff --git a/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewPopup.java b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewPopup.java
+new file mode 100644
+index 0000000..6946007
+--- /dev/null
++++ b/android/src/main/java/com/reactnativecommunity/webview/RNCWebViewPopup.java
+@@ -0,0 +1,130 @@
++package com.reactnativecommunity.webview;
++
++import android.os.Message;
++import android.view.View;
++import android.webkit.WebView;
++
++import com.facebook.react.bridge.Arguments;
++import com.facebook.react.bridge.WritableMap;
++import com.reactnativecommunity.webview.events.TopOpenWindowEvent;
++
++import java.lang.ref.WeakReference;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.UUID;
++
++/** Transfers a Chromium popup to its React Native view, including the pending request. */
++final class RNCWebViewPopup {
++    private static final long ATTACH_TIMEOUT_MS = 10000;
++    // Accessed only from the Android UI thread.
++    private static final Map<String, PendingWindow> pending = new HashMap<>();
++
++    private RNCWebViewPopup() {}
++
++    static boolean open(RNCWebView opener, Message result) {
++        if (opener.openedPopupId != null) {
++            return false;
++        }
++
++        String id = UUID.randomUUID().toString();
++        opener.openedPopupId = id;
++        pending.put(id, new PendingWindow(opener, result));
++        opener.postDelayed(() -> reject(id), ATTACH_TIMEOUT_MS);
++
++        WritableMap event = createWindowEvent();
++        event.putString("nativePopupId", id);
++        dispatch(opener, event);
++        return true;
++    }
++
++    static void attach(String id, RNCWebView child) {
++        PendingWindow window = pending.get(id);
++        if (window == null || !window.opener.isAttachedToWindow()
++                || child.getReactApplicationContext() != window.opener.getReactApplicationContext()
++                || child.copyBackForwardList().getSize() != 0) {
++            notifyClosed(child, id);
++            return;
++        }
++
++        pending.remove(id);
++        child.attachedPopupId = id;
++        child.popupOpener = new WeakReference<>(window.opener);
++        window.deliver(child);
++    }
++
++    static void close(RNCWebView child) {
++        if (child.attachedPopupId != null) {
++            notifyClosed(child, child.attachedPopupId);
++        }
++    }
++
++    static void detach(RNCWebView view) {
++        if (view.openedPopupId != null) {
++            // Destroying the opener releases its pending Chromium contents.
++            pending.remove(view.openedPopupId);
++            view.openedPopupId = null;
++        }
++
++        if (view.popupOpener != null) {
++            RNCWebView opener = view.popupOpener.get();
++            if (opener != null && view.attachedPopupId != null
++                    && view.attachedPopupId.equals(opener.openedPopupId)) {
++                opener.openedPopupId = null;
++            }
++        }
++        view.attachedPopupId = null;
++        view.popupOpener = null;
++    }
++
++    static void notifyBlockedNavigation(RNCWebView view) {
++        if (!view.isAttachedToWindow()) {
++            return;
++        }
++        WritableMap event = createWindowEvent();
++        event.putBoolean("blockedNavigation", true);
++        dispatch(view, event);
++    }
++
++    private static void reject(String id) {
++        PendingWindow window = pending.remove(id);
++        if (window != null) {
++            window.opener.openedPopupId = null;
++            window.deliver(null);
++        }
++    }
++
++    private static void notifyClosed(RNCWebView view, String id) {
++        WritableMap event = createWindowEvent();
++        event.putString("closedPopupId", id);
++        dispatch(view, event);
++    }
++
++    private static WritableMap createWindowEvent() {
++        WritableMap event = Arguments.createMap();
++        event.putString("targetUrl", "");
++        return event;
++    }
++
++    private static void dispatch(RNCWebView view, WritableMap event) {
++        int reactTag = RNCWebViewWrapper.getReactTagFromWebView(view);
++        if (reactTag != View.NO_ID) {
++            view.dispatchEvent(view, new TopOpenWindowEvent(reactTag, event));
++        }
++    }
++
++    private static final class PendingWindow {
++        final RNCWebView opener;
++        final Message result;
++
++        PendingWindow(RNCWebView opener, Message result) {
++            this.opener = opener;
++            this.result = result;
++        }
++
++        void deliver(WebView child) {
++            WebView.WebViewTransport transport = (WebView.WebViewTransport) result.obj;
++            transport.setWebView(child);
++            result.sendToTarget();
++        }
++    }
++}
+diff --git a/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java b/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+index fa8efb8..31a71a4 100644
+--- a/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
++++ b/android/src/newarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+@@ -208,6 +208,30 @@ public class RNCWebViewManager extends ViewGroupManager<RNCWebViewWrapper>
+         mRNCWebViewManagerImpl.setLackPermissionToDownloadMessage(value);
+     }
+ 
++    @Override
++    @ReactProp(name = "preservePopupContext")
++    public void setPreservePopupContext(RNCWebViewWrapper view, boolean preserve) {
++        mRNCWebViewManagerImpl.setPreservePopupContext(view, preserve);
++    }
++
++    @Override
++    @ReactProp(name = "nativePopupId")
++    public void setNativePopupId(RNCWebViewWrapper view, @Nullable String popupId) {
++        mRNCWebViewManagerImpl.setNativePopupId(view, popupId);
++    }
++
++    @Override
++    @ReactProp(name = "allowedNavigationOrigins")
++    public void setAllowedNavigationOrigins(RNCWebViewWrapper view, @Nullable ReadableArray origins) {
++        mRNCWebViewManagerImpl.setAllowedNavigationOrigins(view, origins);
++    }
++
++    @Override
++    @ReactProp(name = "allowedNavigationPathPrefix")
++    public void setAllowedNavigationPathPrefix(RNCWebViewWrapper view, @Nullable String pathPrefix) {
++        mRNCWebViewManagerImpl.setAllowedNavigationPathPrefix(view, pathPrefix);
++    }
++
+     @Override
+     @ReactProp(name = "hasOnOpenWindowEvent")
+     public void setHasOnOpenWindowEvent(RNCWebViewWrapper view, boolean hasEvent) {
+diff --git a/android/src/oldarch/com/reactnativecommunity/webview/RNCWebViewManager.java b/android/src/oldarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+index 974337f..542e2f3 100644
+--- a/android/src/oldarch/com/reactnativecommunity/webview/RNCWebViewManager.java
++++ b/android/src/oldarch/com/reactnativecommunity/webview/RNCWebViewManager.java
+@@ -169,6 +169,26 @@ public class RNCWebViewManager extends ViewGroupManager<RNCWebViewWrapper> {
+         mRNCWebViewManagerImpl.setLackPermissionToDownloadMessage(value);
+     }
+ 
++    @ReactProp(name = "preservePopupContext")
++    public void setPreservePopupContext(RNCWebViewWrapper view, boolean preserve) {
++        mRNCWebViewManagerImpl.setPreservePopupContext(view, preserve);
++    }
++
++    @ReactProp(name = "nativePopupId")
++    public void setNativePopupId(RNCWebViewWrapper view, @Nullable String popupId) {
++        mRNCWebViewManagerImpl.setNativePopupId(view, popupId);
++    }
++
++    @ReactProp(name = "allowedNavigationOrigins")
++    public void setAllowedNavigationOrigins(RNCWebViewWrapper view, @Nullable ReadableArray origins) {
++        mRNCWebViewManagerImpl.setAllowedNavigationOrigins(view, origins);
++    }
++
++    @ReactProp(name = "allowedNavigationPathPrefix")
++    public void setAllowedNavigationPathPrefix(RNCWebViewWrapper view, @Nullable String pathPrefix) {
++        mRNCWebViewManagerImpl.setAllowedNavigationPathPrefix(view, pathPrefix);
++    }
++
+     @ReactProp(name = "hasOnOpenWindowEvent")
+     public void setHasOnOpenWindowEvent(RNCWebViewWrapper view, boolean hasEvent) {
+         mRNCWebViewManagerImpl.setHasOnOpenWindowEvent(view, hasEvent);
+diff --git a/src/RNCWebViewNativeComponent.ts b/src/RNCWebViewNativeComponent.ts
+index ca3af15..059bd66 100644
+--- a/src/RNCWebViewNativeComponent.ts
++++ b/src/RNCWebViewNativeComponent.ts
+@@ -32,6 +32,9 @@ export type WebViewMessageEvent = Readonly<{
+ }>;
+ export type WebViewOpenWindowEvent = Readonly<{
+   targetUrl: string;
++  nativePopupId?: string;
++  closedPopupId?: string;
++  blockedNavigation?: boolean;
+ }>;
+ export type WebViewHttpErrorEvent = Readonly<{
+   url: string;
+@@ -254,6 +257,10 @@ export interface NativeProps extends ViewProps {
+   onMessage: DirectEventHandler<WebViewMessageEvent>;
+   onOpenWindow?: DirectEventHandler<WebViewOpenWindowEvent>;
+   hasOnOpenWindowEvent?: boolean;
++  preservePopupContext?: boolean;
++  nativePopupId?: string;
++  allowedNavigationOrigins?: ReadonlyArray<string>;
++  allowedNavigationPathPrefix?: string;
+   onScroll?: DirectEventHandler<ScrollEvent>;
+   onShouldStartLoadWithRequest: DirectEventHandler<ShouldStartLoadRequestEvent>;
+   showsHorizontalScrollIndicator?: WithDefault<boolean, true>;

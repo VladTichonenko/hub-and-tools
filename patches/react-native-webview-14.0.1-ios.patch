@@ -1,0 +1,476 @@
+diff --git a/apple/RNCWebView.mm b/apple/RNCWebView.mm
+index 2be7877..9911ca4 100644
+--- a/apple/RNCWebView.mm
++++ b/apple/RNCWebView.mm
+@@ -77,6 +77,10 @@ + (ComponentDescriptorProvider)componentDescriptorProvider
+ - (void)prepareForRecycle {
+     [super prepareForRecycle];
+     [_view destroyWebView];
++#if TARGET_OS_IOS
++    _view.nativePopupId = nil;
++    _view.preservePopupContext = NO;
++#endif
+ }
+ #endif // !TARGET_OS_OSX
+ 
+@@ -290,6 +294,10 @@ - (void)updateProps:(Props::Shared const &)props oldProps:(Props::Shared const &
+     }
+ 
+     REMAP_WEBVIEW_PROP(scrollEnabled)
++#if TARGET_OS_IOS
++    REMAP_WEBVIEW_PROP(preservePopupContext)
++    REMAP_WEBVIEW_STRING_PROP(nativePopupId)
++#endif
+     REMAP_WEBVIEW_STRING_PROP(injectedJavaScript)
+     REMAP_WEBVIEW_STRING_PROP(injectedJavaScriptBeforeContentLoaded)
+     REMAP_WEBVIEW_PROP(injectedJavaScriptForMainFrameOnly)
+@@ -445,7 +453,10 @@ - (void)updateProps:(Props::Shared const &)props oldProps:(Props::Shared const &
+                 if (_eventEmitter) {
+                     auto webViewEventEmitter = std::static_pointer_cast<RNCWebViewEventEmitter const>(_eventEmitter);
+                     facebook::react::RNCWebViewEventEmitter::OnOpenWindow data = {
+-                        .targetUrl = nullSafeString([dictionary valueForKey:@"targetUrl"])
++                        .targetUrl = nullSafeString([dictionary valueForKey:@"targetUrl"]),
++                        .nativePopupId = nullSafeString([dictionary valueForKey:@"nativePopupId"]),
++                        .closedPopupId = nullSafeString([dictionary valueForKey:@"closedPopupId"]),
++                        .blockedNavigation = static_cast<bool>([[dictionary valueForKey:@"blockedNavigation"] boolValue])
+                     };
+                     webViewEventEmitter->onOpenWindow(data);
+                 }
+diff --git a/apple/RNCWebViewImpl.h b/apple/RNCWebViewImpl.h
+index 1f637c1..5012bb7 100644
+--- a/apple/RNCWebViewImpl.h
++++ b/apple/RNCWebViewImpl.h
+@@ -64,6 +64,10 @@ shouldStartLoadForRequest:(NSMutableDictionary<NSString *, id> *)request
+ @property (nonatomic, copy) RCTDirectEventBlock onScroll;
+ @property (nonatomic, copy) RCTDirectEventBlock onContentProcessDidTerminate;
+ @property (nonatomic, copy) RCTDirectEventBlock onOpenWindow;
++#if TARGET_OS_IOS
++@property (nonatomic, assign) BOOL preservePopupContext;
++@property (nonatomic, copy, nullable) NSString *nativePopupId;
++#endif
+ 
+ 
+ @property (nonatomic, weak) id<RNCWebViewDelegate> _Nullable delegate;
+diff --git a/apple/RNCWebViewImpl.m b/apple/RNCWebViewImpl.m
+index 3890426..fa65bcd 100644
+--- a/apple/RNCWebViewImpl.m
++++ b/apple/RNCWebViewImpl.m
+@@ -126,8 +126,108 @@ @interface RNCWebViewImpl () <WKUIDelegate, WKNavigationDelegate, WKScriptMessag
+ @property (nonatomic, strong) WKUserScript *injectedObjectJsonScript;
+ @property (nonatomic, strong) WKUserScript *atStartScript;
+ @property (nonatomic, strong) WKUserScript *atEndScript;
++#if TARGET_OS_IOS
++@property (nonatomic, copy, nullable) NSString *openedPopupId;
++@property (nonatomic, copy, nullable) NSString *attachedPopupId;
++@property (nonatomic, weak, nullable) RNCWebViewImpl *popupChild;
++@property (nonatomic, weak, nullable) RNCWebViewImpl *popupOpener;
++
++- (void)emitPopupEvent:(NSString *)field identifier:(NSString *)identifier;
++- (void)releasePopupContext;
++#endif
++@end
++
++#if TARGET_OS_IOS
++typedef void (^RNCPopupDecision)(RNCWebViewImpl * _Nullable host);
++
++// WebKit requires the popup view synchronously. Its initial navigation waits for the
++// React Native payment screen to take ownership and supply the normal navigation policy.
++@interface RNCWebViewPendingPopup : NSObject <WKNavigationDelegate, WKUIDelegate>
++@property (nonatomic, copy) NSString *identifier;
++@property (nonatomic, weak) RNCWebViewImpl *opener;
++@property (nonatomic, strong) RNCWKWebView *webView;
++@property (nonatomic, strong) NSMutableArray *decisions;
++
++- (void)resolveDecisionsWithHost:(nullable RNCWebViewImpl *)host;
+ @end
+ 
++static NSMutableDictionary<NSString *, RNCWebViewPendingPopup *> *RNCWebViewPendingPopups(void)
++{
++  static NSMutableDictionary<NSString *, RNCWebViewPendingPopup *> *popups;
++  static dispatch_once_t onceToken;
++  dispatch_once(&onceToken, ^{
++    popups = [NSMutableDictionary new];
++  });
++  return popups;
++}
++
++static void RNCCancelPendingPopup(RNCWebViewPendingPopup *popup, BOOL notify)
++{
++  [RNCWebViewPendingPopups() removeObjectForKey:popup.identifier];
++  RNCWebViewImpl *opener = popup.opener;
++  if ([opener.openedPopupId isEqualToString:popup.identifier]) {
++    opener.openedPopupId = nil;
++  }
++  popup.webView.UIDelegate = nil;
++  popup.webView.navigationDelegate = nil;
++  [popup resolveDecisionsWithHost:nil];
++  [popup.webView stopLoading];
++  if (notify) {
++    [opener emitPopupEvent:@"closedPopupId" identifier:popup.identifier];
++  }
++}
++
++@implementation RNCWebViewPendingPopup
++
++- (void)webView:(WKWebView *)webView
++    decidePolicyForNavigationAction:(WKNavigationAction *)action
++    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
++{
++  __weak WKWebView *pendingWebView = webView;
++  [self.decisions addObject:[^(RNCWebViewImpl *host) {
++    if (host && pendingWebView) {
++      [host webView:pendingWebView decidePolicyForNavigationAction:action decisionHandler:decisionHandler];
++    } else {
++      decisionHandler(WKNavigationActionPolicyCancel);
++    }
++  } copy]];
++}
++
++- (void)webView:(WKWebView *)webView
++    decidePolicyForNavigationResponse:(WKNavigationResponse *)response
++    decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler
++{
++  __weak WKWebView *pendingWebView = webView;
++  [self.decisions addObject:[^(RNCWebViewImpl *host) {
++    if (host && pendingWebView) {
++      [host webView:pendingWebView decidePolicyForNavigationResponse:response decisionHandler:decisionHandler];
++    } else {
++      decisionHandler(WKNavigationResponsePolicyCancel);
++    }
++  } copy]];
++}
++
++- (void)resolveDecisionsWithHost:(RNCWebViewImpl *)host
++{
++  NSArray *decisions = [self.decisions copy];
++  [self.decisions removeAllObjects];
++  for (RNCPopupDecision decision in decisions) {
++    decision(host);
++  }
++}
++
++- (void)webViewDidClose:(WKWebView *)webView
++{
++  RNCCancelPendingPopup(self, YES);
++}
++
++- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView
++{
++  RNCCancelPendingPopup(self, YES);
++}
++@end
++#endif
++
+ @implementation RNCWebViewImpl
+ {
+ #if !TARGET_OS_OSX
+@@ -310,6 +410,9 @@ - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction menuForConf
+ 
+ - (void)dealloc
+ {
++#if TARGET_OS_IOS
++  [self releasePopupContext];
++#endif
+   [[NSNotificationCenter defaultCenter] removeObserver:self];
+   if (@available(iOS 11.0, *)) {
+     [self.webView.configuration.websiteDataStore.httpCookieStore removeObserver:self];
+@@ -389,6 +492,37 @@ - (BOOL)canPerformAction:(SEL)action withSender:(id)sender
+  */
+ - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures
+ {
++#if TARGET_OS_IOS
++  if (_attachedPopupId) {
++    return nil;
++  }
++  if (_preservePopupContext) {
++    if (!_onOpenWindow || _openedPopupId || !navigationAction.sourceFrame.isMainFrame) {
++      return nil;
++    }
++
++    NSString *identifier = [[NSUUID UUID] UUIDString];
++    RNCWebViewPendingPopup *popup = [RNCWebViewPendingPopup new];
++    popup.identifier = identifier;
++    popup.opener = self;
++    popup.decisions = [NSMutableArray new];
++    popup.webView = [[RNCWKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
++    popup.webView.navigationDelegate = popup;
++    popup.webView.UIDelegate = popup;
++
++    _openedPopupId = identifier;
++    RNCWebViewPendingPopups()[identifier] = popup;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++      RNCWebViewPendingPopup *expired = RNCWebViewPendingPopups()[identifier];
++      if (expired) {
++        RNCCancelPendingPopup(expired, YES);
++      }
++    });
++    [self emitPopupEvent:@"nativePopupId" identifier:identifier];
++    return popup.webView;
++  }
++#endif
++
+   if (!navigationAction.targetFrame.isMainFrame) {
+     NSURL *url = navigationAction.request.URL;
+ 
+@@ -403,6 +537,45 @@ - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWe
+   return nil;
+ }
+ 
++#if TARGET_OS_IOS
++- (void)emitPopupEvent:(NSString *)field identifier:(NSString *)identifier
++{
++  if (_onOpenWindow) {
++    _onOpenWindow(@{@"targetUrl": @"", field: identifier});
++  }
++}
++
++- (void)webViewDidClose:(WKWebView *)webView
++{
++  if (webView == _webView && _attachedPopupId) {
++    [self emitPopupEvent:@"closedPopupId" identifier:_attachedPopupId];
++  }
++}
++
++- (void)releasePopupContext
++{
++  if (_openedPopupId) {
++    RNCWebViewPendingPopup *pending = RNCWebViewPendingPopups()[_openedPopupId];
++    if (pending) {
++      RNCCancelPendingPopup(pending, NO);
++    } else if (_popupChild) {
++      [_popupChild.webView stopLoading];
++      [_popupChild emitPopupEvent:@"closedPopupId" identifier:_openedPopupId];
++    }
++    _openedPopupId = nil;
++    _popupChild = nil;
++  }
++
++  RNCWebViewImpl *opener = _popupOpener;
++  if (opener.popupChild == self) {
++    opener.popupChild = nil;
++    opener.openedPopupId = nil;
++  }
++  _attachedPopupId = nil;
++  _popupOpener = nil;
++}
++#endif
++
+ /**
+  * Enables file input on macos, see https://developer.apple.com/documentation/webkit/wkuidelegate/1641952-webview
+  */
+@@ -515,8 +688,28 @@ - (WKWebViewConfiguration *)setUpWkWebViewConfig
+ - (void)didMoveToWindow
+ {
+   if (self.window != nil && _webView == nil) {
+-    WKWebViewConfiguration *wkWebViewConfig = [self setUpWkWebViewConfig];
+-    _webView = [[RNCWKWebView alloc] initWithFrame:self.bounds configuration: wkWebViewConfig];
++#if TARGET_OS_IOS
++    RNCWebViewPendingPopup *pending = nil;
++    if (_nativePopupId.length > 0) {
++      pending = RNCWebViewPendingPopups()[_nativePopupId];
++      RNCWebViewImpl *opener = pending.opener;
++      if (!opener || opener == self || !opener.webView) {
++        [self emitPopupEvent:@"closedPopupId" identifier:_nativePopupId];
++        return;
++      }
++
++      [RNCWebViewPendingPopups() removeObjectForKey:_nativePopupId];
++      _attachedPopupId = pending.identifier;
++      _popupOpener = opener;
++      opener.popupChild = self;
++      _webView = pending.webView;
++      _webView.frame = self.bounds;
++    } else
++#endif
++    {
++      WKWebViewConfiguration *wkWebViewConfig = [self setUpWkWebViewConfig];
++      _webView = [[RNCWKWebView alloc] initWithFrame:self.bounds configuration: wkWebViewConfig];
++    }
+     [self setBackgroundColor: _savedBackgroundColor];
+ #if !TARGET_OS_OSX
+     // Apply once at creation time. The prop is documented as non-reactive —
+@@ -588,7 +781,14 @@ - (void)didMoveToWindow
+     [self addSubview:_webView];
+     [self setHideKeyboardAccessoryView: _savedHideKeyboardAccessoryView];
+     [self setKeyboardDisplayRequiresUserAction: _savedKeyboardDisplayRequiresUserAction];
+-    [self visitSource];
++#if TARGET_OS_IOS
++    if (pending) {
++      [pending resolveDecisionsWithHost:self];
++    } else
++#endif
++    {
++      [self visitSource];
++    }
+   }
+ 
+ #if !TARGET_OS_OSX
+@@ -627,9 +827,19 @@ - (void)destroyWebView
+ - (void)removeFromSuperview
+ #endif
+ {
++#if TARGET_OS_IOS
++  BOOL ownsScripts = _attachedPopupId == nil;
++  [self releasePopupContext];
++#else
++  BOOL ownsScripts = YES;
++#endif
+   if (_webView) {
+-    [_webView.configuration.userContentController removeScriptMessageHandlerForName:HistoryShimName];
+-    [_webView.configuration.userContentController removeScriptMessageHandlerForName:MessageHandlerName];
++    if (ownsScripts) {
++      [_webView.configuration.userContentController removeScriptMessageHandlerForName:HistoryShimName];
++      [_webView.configuration.userContentController removeScriptMessageHandlerForName:MessageHandlerName];
++    }
++    _webView.UIDelegate = nil;
++    _webView.navigationDelegate = nil;
+     [_webView removeObserver:self forKeyPath:@"estimatedProgress"];
+     [_webView removeFromSuperview];
+     if (@available(iOS 15.0, macOS 12.0, *)) {
+@@ -789,6 +999,15 @@ - (void)setAutomaticallyAdjustsScrollIndicatorInsets:(BOOL)automaticallyAdjustsS
+ - (void)userContentController:(WKUserContentController *)userContentController
+       didReceiveScriptMessage:(WKScriptMessage *)message
+ {
++#if TARGET_OS_IOS
++  if (message.webView && message.webView != _webView) {
++    RNCWebViewImpl *child = _popupChild;
++    if (child.webView == message.webView) {
++      [child userContentController:userContentController didReceiveScriptMessage:message];
++    }
++    return;
++  }
++#endif
+   if ([message.name isEqualToString:HistoryShimName]) {
+     if (_onLoadingFinish) {
+       NSMutableDictionary<NSString *, id> *event = [self baseEvent];
+@@ -849,6 +1068,11 @@ - (void)refreshContentInset
+ 
+ - (void)visitSource
+ {
++#if TARGET_OS_IOS
++  if (_attachedPopupId && _source.count == 0) {
++    return;
++  }
++#endif
+   // Check for a static html source first
+   NSString *html = [RCTConvert NSString:_source[@"html"]];
+   if (html) {
+@@ -1359,10 +1583,26 @@ - (void)                  webView:(WKWebView *)webView
+ 
+     WKNavigationType navigationType = navigationAction.navigationType;
+     NSURLRequest *request = navigationAction.request;
++    NSString *requestURL = request.URL.absoluteString ?: @"about:blank";
+     BOOL isTopFrame = [request.URL isEqual:request.mainDocumentURL];
+     BOOL hasTargetFrame = navigationAction.targetFrame != nil;
+ 
+-    if (_onOpenWindow && !hasTargetFrame) {
++    BOOL opensNativePopup = NO;
++#if TARGET_OS_IOS
++    if (!hasTargetFrame && (_preservePopupContext || _attachedPopupId)) {
++      if (_openedPopupId || !navigationAction.sourceFrame.isMainFrame ||
++          (_attachedPopupId && ![request.HTTPMethod isEqualToString:@"GET"])) {
++        decisionHandler(WKNavigationActionPolicyCancel);
++        return;
++      }
++      opensNativePopup = _preservePopupContext;
++      isTopFrame = YES;
++    } else if (hasTargetFrame && (_preservePopupContext || _attachedPopupId)) {
++      isTopFrame = navigationAction.targetFrame.isMainFrame;
++    }
++#endif
++
++    if (_onOpenWindow && !hasTargetFrame && !opensNativePopup) {
+       // When OnOpenWindow should be called, we want to prevent the navigation
+       // If not prevented, the `decisionHandler` is called first and after that `createWebViewWithConfiguration` is called
+       // In that order the WebView's ref would be updated with the target URL even if `createWebViewWithConfiguration` does not call `loadRequest`
+@@ -1370,28 +1610,32 @@ - (void)                  webView:(WKWebView *)webView
+       // By preventing the navigation here, we also prevent the WebView's ref mutation
+       // The counterpart is that we have to manually call `_onOpenWindow` here, because no navigation means no call to `createWebViewWithConfiguration`
+       NSMutableDictionary<NSString *, id> *event = [self baseEvent];
+-      [event addEntriesFromDictionary: @{@"targetUrl": request.URL.absoluteString}];
++      [event addEntriesFromDictionary: @{@"targetUrl": requestURL}];
+       decisionHandler(WKNavigationActionPolicyCancel);
+       _onOpenWindow(event);
+       return;
+     }
+ 
+     if (_onShouldStartLoadWithRequest) {
++        __weak RNCWebViewImpl *weakSelf = self;
++        __weak WKWebView *decisionWebView = webView;
+         int lockIdentifier = [[RNCWebViewDecisionManager getInstance] setDecisionHandler: ^(BOOL shouldStart){
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                if (!shouldStart) {
++                RNCWebViewImpl *host = weakSelf;
++                WKWebView *requestedView = decisionWebView;
++                if (!shouldStart || !host || !requestedView || host.webView != requestedView) {
+                     decisionHandler(WKNavigationActionPolicyCancel);
+                     return;
+                 }
+-                if (self->_onLoadingStart) {
++                if (host->_onLoadingStart) {
+                     // We have this check to filter out iframe requests and whatnot
+-                    if (isTopFrame) {
+-                        NSMutableDictionary<NSString *, id> *event = [self baseEvent];
++                    if (isTopFrame && !opensNativePopup) {
++                        NSMutableDictionary<NSString *, id> *event = [host baseEvent];
+                         [event addEntriesFromDictionary: @{
+-                            @"url": (request.URL).absoluteString,
++                            @"url": requestURL,
+                             @"navigationType": navigationTypes[@(navigationType)]
+                         }];
+-                        self->_onLoadingStart(event);
++                        host->_onLoadingStart(event);
+                     }
+                 }
+ 
+@@ -1407,7 +1651,7 @@ - (void)                  webView:(WKWebView *)webView
+           }];
+         }
+         [event addEntriesFromDictionary: @{
+-            @"url": (request.URL).absoluteString,
++            @"url": requestURL,
+             @"navigationType": navigationTypes[@(navigationType)],
+             @"isTopFrame": @(isTopFrame),
+             @"hasTargetFrame": @(hasTargetFrame),
+@@ -1420,10 +1664,10 @@ - (void)                  webView:(WKWebView *)webView
+ 
+     if (_onLoadingStart) {
+         // We have this check to filter out iframe requests and whatnot
+-        if (isTopFrame) {
++        if (isTopFrame && !opensNativePopup) {
+             NSMutableDictionary<NSString *, id> *event = [self baseEvent];
+             [event addEntriesFromDictionary: @{
+-                @"url": (request.URL).absoluteString,
++                @"url": requestURL,
+                 @"navigationType": navigationTypes[@(navigationType)]
+             }];
+             _onLoadingStart(event);
+@@ -1843,6 +2087,13 @@ - (void)syncCookiesToWebView:(void (^)(void))completion {
+ }
+ 
+ - (void)resetupScripts:(WKWebViewConfiguration *)wkWebViewConfig {
++#if TARGET_OS_IOS
++  // WebKit passes the opener's user-content controller into its popup configuration.
++  // Leave ownership and the message handlers with the opener while the child is active.
++  if (_attachedPopupId) {
++    return;
++  }
++#endif
+   [wkWebViewConfig.userContentController removeAllUserScripts];
+   [wkWebViewConfig.userContentController removeScriptMessageHandlerForName:MessageHandlerName];
+   if(self.enableApplePay){
+diff --git a/apple/RNCWebViewManager.mm b/apple/RNCWebViewManager.mm
+index a510ffd..d765199 100644
+--- a/apple/RNCWebViewManager.mm
++++ b/apple/RNCWebViewManager.mm
+@@ -52,6 +52,10 @@ - (RNCView *)view
+ RCT_EXPORT_VIEW_PROPERTY(onShouldStartLoadWithRequest, RCTDirectEventBlock)
+ RCT_EXPORT_VIEW_PROPERTY(onContentProcessDidTerminate, RCTDirectEventBlock)
+ RCT_EXPORT_VIEW_PROPERTY(onOpenWindow, RCTDirectEventBlock)
++#if TARGET_OS_IOS
++RCT_EXPORT_VIEW_PROPERTY(preservePopupContext, BOOL)
++RCT_EXPORT_VIEW_PROPERTY(nativePopupId, NSString)
++#endif
+ RCT_EXPORT_VIEW_PROPERTY(injectedJavaScript, NSString)
+ RCT_EXPORT_VIEW_PROPERTY(injectedJavaScriptBeforeContentLoaded, NSString)
+ RCT_EXPORT_VIEW_PROPERTY(injectedJavaScriptForMainFrameOnly, BOOL)
